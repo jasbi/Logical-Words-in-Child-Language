@@ -26,6 +26,119 @@ library(gridExtra)
 knitr::opts_chunk$set(error = FALSE)
 ```
 
+## Rates, diagnostics and model fitting
+
+The default cache policy is `on_change`. For a deliberate full refit, set `options(negation.file_refit = "always")` before knitting in a fresh session. Only a full refit replaces the language's sampling log.
+
+```{r sampling_options, include=FALSE}
+full_refit <- identical(getOption("negation.file_refit"), "always")
+if (full_refit) {
+  attempt_log <- tempfile(fileext = ".csv")
+  previous_options <- options(mc.cores = 4L, negation.diagnostics_file = attempt_log)
+}
+```
+
+```{r negation_functions, include=FALSE}
+# OPTION_1 uses one child calendar per language. Do not create observations
+# for unrecorded months after 10, or count early speech in the zero baseline.
+negation_rates <- function(counts, totals, keys) {
+  months <- totals %>%
+    filter(speaker == "child", between(age, 11, 71), total > 0) %>%
+    bind_rows(tibble(speaker = "child", age = 0:10, total = 0L)) %>%
+    arrange(age)
+  series <- distinct(counts, across(all_of(keys)))
+  by <- c(keys, "speaker", "age")
+  stopifnot(!anyDuplicated(months$age), !anyDuplicated(counts[by]))
+
+  child <- crossing(series, months) %>%
+    left_join(counts, by = by) %>%
+    mutate(freq = if_else(age <= 10, 0L, coalesce(freq, 0L)))
+  # Keep the existing coverage of the descriptive parent series.
+  parent <- counts %>%
+    filter(speaker == "parent") %>%
+    left_join(totals, by = c("speaker", "age"))
+
+  rates <- bind_rows(child, parent) %>%
+    group_by(across(all_of(c(keys, "speaker")))) %>%
+    arrange(age, .by_group = TRUE) %>%
+    mutate(
+      relfreq = if_else(total > 0, freq / total, 0),
+      ppt = relfreq * 1000,
+      cum_freq = cumsum(freq),
+      cum_total = cumsum(total),
+      cumulative_relfreq = if_else(cum_total > 0, cum_freq / cum_total, 0),
+      cumulative_ppt = cumulative_relfreq * 1000
+    ) %>%
+    ungroup() %>%
+    select(all_of(by), freq, total, relfreq, ppt, cum_freq, cum_total,
+           cumulative_relfreq, cumulative_ppt)
+
+  # Compare every word and scope to the same full monthly token reference.
+  checks <- rates %>%
+    filter(speaker == "child") %>%
+    group_by(across(all_of(keys))) %>%
+    summarise(ok = identical(age, months$age) &&
+                identical(cum_total, cumsum(months$total)), .groups = "drop")
+  stopifnot(nrow(checks) == nrow(series), all(checks$ok))
+  rates
+}
+
+negation_diagnostics <- function(fit) {
+  vars <- c("b_upperAsymptote_Intercept", "b_growthRate_Intercept",
+            "b_lag_Intercept", "sigma")
+  draws <- posterior::subset_draws(posterior::as_draws_array(fit), variable = vars)
+  stats <- posterior::summarise_draws(draws, "rhat", "ess_bulk")
+  sampler <- do.call(rbind, rstan::get_sampler_params(fit$fit, inc_warmup = FALSE))
+  stopifnot(nrow(stats) == 4, all(is.finite(stats$rhat)), all(is.finite(stats$ess_bulk)))
+  tibble(max_rhat = max(stats$rhat), min_bulk_ess = min(stats$ess_bulk),
+         divergences = sum(sampler[, "divergent__"]))
+}
+
+# The monthly percentage model has a fixed 0-100 prior. Each cumulative
+# word or scope model gets its own upper limit from the complete child grid.
+fit_negation_gompertz <- function(data, file, outcome = "cumulative_ppt") {
+  stopifnot(outcome %in% c("pct", "cumulative_ppt"), all(data$speaker == "child"),
+            all(is.finite(data[[outcome]])), !is.unsorted(data$age, strictly = TRUE))
+  upper <- if (outcome == "pct") 100 else max(5, ceiling(2 * max(data$cumulative_ppt)))
+  model <- sub("_lagModel$", "", basename(file))
+  run_fit <- function(control, refit, previous = NA) {
+    message("Sampling ", model, " with adapt_delta = ", control$adapt_delta)
+    # brm(fit = ...) reuses the first fit's metadata as well as the compiled code.
+    if (inherits(previous, "brmsfit")) previous$stan_args$control <- control
+    fit <- brms::brm(
+      bf(as.formula(paste(
+        outcome, "~ upperAsymptote * exp(-exp(((growthRate * exp(1)) /",
+        "upperAsymptote) * (lag - age) + 1))"
+      )), upperAsymptote ~ 1, growthRate ~ 1, lag ~ 1, nl = TRUE),
+      data = data,
+      prior = c(
+        set_prior(sprintf("uniform(0, %s)", upper), nlpar = "upperAsymptote", lb = 0, ub = upper),
+        prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
+        prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
+      ),
+      chains = 4, iter = 10000, warmup = 5000, seed = 16,
+      control = control, fit = previous, file = file, file_refit = refit
+    )
+    diagnostics <- negation_diagnostics(fit)
+    log_path <- getOption("negation.diagnostics_file")
+    if (!is.null(log_path)) {
+      record <- tibble(model = model, adapt_delta = control$adapt_delta,
+                       max_treedepth = control$max_treedepth %||% 10L, diagnostics)
+      readr::write_csv(record, log_path, append = file.exists(log_path))
+    }
+    list(fit = fit, diagnostics = diagnostics)
+  }
+
+  first <- run_fit(list(adapt_delta = 0.95), getOption("negation.file_refit", "on_change"))
+  if (first$diagnostics$divergences > 0 || first$diagnostics$max_rhat > 1.01) {
+    # Use only the newly compiled program. Draw all four chains again.
+    retry <- run_fit(list(adapt_delta = 0.99, max_treedepth = 12), "always", first$fit)
+    return(retry$fit)
+  }
+  first$fit
+}
+```
+
 # Load Data
 
 Loads `mandarin_tokens_processed` from the processed Feather file with `speaker`, `age`, `negation_category`, and `negation_scope`. Creates `mandarin_model_dir` for cached models.
@@ -45,9 +158,9 @@ mandarin_tokens_processed <- read_feather(
 
 Counts `mandarin_tokens_processed` rows by `speaker` and `age` as `mandarin_speaker_age_totals` and selects rows with nonmissing `negation_category` as `mandarin_negator_tokens`.
 
-- Every 不 counts as 不, including 不是, 不要, and 不知道.
-- Every 没 or traditional 沒 counts as 没, including 没有 and 沒有.
-- A-not-A questions count toward their negator: 是不是 and 好不好 → 不, 有没有 → 没.
+- Retained 不 forms include 不是, 不要, and 不知道.
+- Retained 没 and traditional 沒 forms include 没有 and 沒有.
+- The extraction excludes the negator in A-not-A questions such as 是不是, 好不好, 有没有, and 要不要. All tokens remain in the monthly totals, and separate negators in the same utterance still count.
 
 ```{r negator_tokens}
 # Tokens per speaker and month: the denominator for every rate (ages 0-10 set to zero).
@@ -100,31 +213,12 @@ saveRDS(mandarin_negation_relfreq, file.path(mandarin_data_dir, "mandarin_negati
 
 ## Individual Negator Rates
 
-Calculates monthly `ppt` and cumulative `cumulative_ppt` by `word` in `mandarin_functionword_relfreq`. Retains child ages 0–10 and later months with positive counts in each word-specific cumulative denominator.
+Calculates monthly `ppt` and cumulative `cumulative_ppt` by `word` in `mandarin_functionword_relfreq`. Uses the 0–10 zero baseline and all observed child months from 11–71, with zero counts for absent targets. `negation_rates()` checks each child denominator against all monthly tokens.
 
 ```{r functionword_relfreq}
 mandarin_functionword_relfreq <- mandarin_negator_tokens %>%
   count(word, speaker, age, name = "freq") %>%
-  complete(word, speaker = "child", age = 0:10, fill = list(freq = 0L)) %>%
-  mutate(freq = if_else(speaker == "child" & age <= 10, 0L, freq)) %>%
-  left_join(mandarin_speaker_age_totals, by = c("speaker", "age")) %>%
-  mutate(
-    total = replace_na(total, 0),
-    relfreq = if_else(total == 0, 0, freq / total),
-    ppt = relfreq * 1000
-  ) %>%
-  filter(freq > 0 | (speaker == "child" & age %in% 0:10)) %>%
-  group_by(word, speaker) %>%
-  arrange(age, .by_group = TRUE) %>%
-  mutate(
-    cum_freq = cumsum(freq),
-    cum_total = cumsum(total),
-    cumulative_relfreq = if_else(cum_total == 0, 0, cum_freq / cum_total),
-    cumulative_ppt = cumulative_relfreq * 1000
-  ) %>%
-  ungroup() %>%
-  select(word, speaker, age, freq, total, relfreq, ppt,
-         cum_freq, cum_total, cumulative_relfreq, cumulative_ppt)
+  negation_rates(mandarin_speaker_age_totals, "word")
 
 saveRDS(mandarin_functionword_relfreq, file.path(mandarin_data_dir, "mandarin_functionword_relfreq.RDS"))
 ```
@@ -151,21 +245,10 @@ mandarin_negation_overall_plot
 ```
 
 ```{r negation_overall_growth_model, include=FALSE}
-mandarin_negation_lagModel <- brm(
-  bf(pct ~ upperAsymptote * exp(-exp(((growthRate*exp(1))/upperAsymptote)*(lag-age)+1)),
-     upperAsymptote ~ 1,
-     growthRate ~ 1,
-     lag ~ 1,
-     nl = TRUE),
-  data = filter(mandarin_negation_relfreq, speaker == "child"),
-  prior = c(
-    prior(uniform(0, 100), nlpar = "upperAsymptote", lb = 0, ub = 100),
-    prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
-    prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
-  ),
-  file = file.path(mandarin_model_dir, "mandarin_negation_lagModel"),
-  file_refit = "on_change",
-  iter = 10000)
+mandarin_negation_lagModel <- fit_negation_gompertz(
+  filter(mandarin_negation_relfreq, speaker == "child"),
+  file.path(mandarin_model_dir, "mandarin_negation_lagModel"), "pct"
+)
 ```
 
 ```{r negation_overall_predictions}
@@ -211,28 +294,15 @@ mandarin_functionword_relfreq %>%
 ```
 
 ```{r bu_growth_model, include=FALSE}
-mandarin_bu_lagModel <- brm(
-  bf(cumulative_ppt  ~ upperAsymptote * exp(-exp(((growthRate*exp(1))/upperAsymptote)*(lag-age)+1)),
-     upperAsymptote ~ 1,
-     growthRate ~ 1,
-     lag ~ 1,
-     nl = TRUE),
-  data = filter(mandarin_functionword_relfreq, word=="不", speaker=="child"),
-  prior = c(
-    prior(uniform(0, 40), nlpar = "upperAsymptote", lb = 0, ub = 40),
-    prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
-    prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
-  ),
-  file = file.path(mandarin_model_dir, "mandarin_bu_lagModel"),
-  file_refit = "on_change",
-  iter = 10000,
-  seed = 16)
+mandarin_bu_childdata <- filter(mandarin_functionword_relfreq, word == "不", speaker == "child")
+mandarin_bu_lagModel <- fit_negation_gompertz(
+  mandarin_bu_childdata, file.path(mandarin_model_dir, "mandarin_bu_lagModel")
+)
 ```
 
 ```{r bu_predictions}
 mandarin_bu_predictions <- as.data.frame(fitted(mandarin_bu_lagModel))
 
-mandarin_bu_childdata <- filter(mandarin_functionword_relfreq, word=="不", speaker=="child")
 mandarin_bu_childdata$predictions <- mandarin_bu_predictions[, "Estimate"]
 
 saveRDS(mandarin_bu_childdata, file.path(mandarin_data_dir, "mandarin_bu_childdata.RDS"))
@@ -283,28 +353,15 @@ mandarin_functionword_relfreq %>%
 ```
 
 ```{r mei_growth_model, include=FALSE}
-mandarin_mei_lagModel <- brm(
-  bf(cumulative_ppt  ~ upperAsymptote * exp(-exp(((growthRate*exp(1))/upperAsymptote)*(lag-age)+1)),
-     upperAsymptote ~ 1,
-     growthRate ~ 1,
-     lag ~ 1,
-     nl = TRUE),
-  data = filter(mandarin_functionword_relfreq, word=="没", speaker=="child"),
-  prior = c(
-    prior(uniform(0, 20), nlpar = "upperAsymptote", lb = 0, ub = 20),
-    prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
-    prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
-  ),
-  file = file.path(mandarin_model_dir, "mandarin_mei_lagModel"),
-  file_refit = "on_change",
-  iter = 10000,
-  seed = 16)
+mandarin_mei_childdata <- filter(mandarin_functionword_relfreq, word == "没", speaker == "child")
+mandarin_mei_lagModel <- fit_negation_gompertz(
+  mandarin_mei_childdata, file.path(mandarin_model_dir, "mandarin_mei_lagModel")
+)
 ```
 
 ```{r mei_predictions}
 mandarin_mei_predictions <- as.data.frame(fitted(mandarin_mei_lagModel))
 
-mandarin_mei_childdata <- filter(mandarin_functionword_relfreq, word=="没", speaker=="child")
 mandarin_mei_childdata$predictions <- mandarin_mei_predictions[, "Estimate"]
 
 saveRDS(mandarin_mei_childdata, file.path(mandarin_data_dir, "mandarin_mei_childdata.RDS"))
@@ -344,51 +401,17 @@ Calculates scope-specific `cumulative_ppt` and fits child Gompertz curves by `ne
 
 ### Calculate Scope Rates
 
-Calculates `cumulative_ppt` by `negation_scope` and `negation_category` from `mandarin_negator_tokens` against `mandarin_child_age_totals`. Saves `mandarin_negation_scope_relfreq`.
+Calculates `cumulative_ppt` by `negation_scope` and `negation_category` from `mandarin_negator_tokens` against `mandarin_speaker_age_totals`. Saves `mandarin_negation_scope_relfreq`.
 
 ```{r negation_scope_data, include=FALSE}
 mandarin_negation_words <- c("不", "没")
 mandarin_negation_labels <- c("不 bù", "没 méi")
 mandarin_negation_model_names <- c("不" = "bu", "没" = "mei")
-mandarin_negation_asymptotes <- c("不" = 40, "没" = 20)
 
-# Child word tokens per month (ages 0-10 are already zero).
-mandarin_child_age_totals <- mandarin_speaker_age_totals %>%
-  filter(speaker == "child") %>%
-  select(age, total) %>%
-  arrange(age)
-
-# Each negator takes the type of its utterance; mixed utterances are left out.
-mandarin_scope_counts <- mandarin_negator_tokens %>%
+mandarin_negation_scope_relfreq <- mandarin_negator_tokens %>%
   filter(speaker == "child", negation_scope %in% c("sentential", "discourse")) %>%
-  count(negation_scope, negation_category = word, age, name = "freq")
-
-mandarin_negation_scope_relfreq <- tidyr::crossing(
-  negation_scope = c("sentential", "discourse"),
-  negation_category = mandarin_negation_words,
-  mandarin_child_age_totals
-) %>%
-  left_join(
-    mandarin_scope_counts,
-    by = c("negation_scope", "negation_category", "age")
-  ) %>%
-  mutate(
-    speaker = "child",
-    freq = replace_na(freq, 0L),
-    freq = if_else(age <= 10, 0L, freq),
-    relfreq = if_else(total == 0, 0, freq / total),
-    ppt = relfreq * 1000
-  ) %>%
-  filter(freq > 0 | age %in% 0:10) %>%
-  group_by(negation_scope, negation_category) %>%
-  arrange(age, .by_group = TRUE) %>%
-  mutate(
-    cum_freq = cumsum(freq),
-    cum_total = cumsum(total),
-    cumulative_relfreq = if_else(cum_total == 0, 0, cum_freq / cum_total),
-    cumulative_ppt = cumulative_relfreq * 1000
-  ) %>%
-  ungroup()
+  count(negation_scope, negation_category = word, speaker, age, name = "freq") %>%
+  negation_rates(mandarin_speaker_age_totals, c("negation_scope", "negation_category"))
 
 mandarin_sentential_negation_childdata <- mandarin_negation_scope_relfreq %>%
   filter(negation_scope == "sentential")
@@ -407,7 +430,7 @@ saveRDS(
 Fits Gompertz curves to scope series with positive `cumulative_ppt` and saves `mandarin_sentential_negation_childdata` and `mandarin_discourse_negation_childdata` with `predictions`.
 
 ```{r negation_scope_curve_data, include=FALSE}
-# Use the same per-word asymptote limits as the individual Mandarin models.
+# Calculate the asymptote prior separately for each scope series.
 mandarin_fit_scope_growth <- function(scope_data, scope_name) {
   if (nrow(scope_data) == 0L ||
       !all(scope_data$negation_category %in% mandarin_negation_words)) {
@@ -430,36 +453,11 @@ mandarin_fit_scope_growth <- function(scope_data, scope_name) {
       return(word_data)
     }
 
-    asymptote <- mandarin_negation_asymptotes[[w]]
-    model <- brms::brm(
-      brms::bf(
-        cumulative_ppt ~ upperAsymptote *
-          exp(-exp(((growthRate * exp(1)) / upperAsymptote) * (lag - age) + 1)),
-        upperAsymptote ~ 1,
-        growthRate ~ 1,
-        lag ~ 1,
-        nl = TRUE
-      ),
-      data = word_data,
-      prior = c(
-        brms::set_prior(
-          sprintf("uniform(0, %s)", asymptote),
-          nlpar = "upperAsymptote", lb = 0, ub = asymptote
-        ),
-        brms::set_prior("uniform(0, 10)", nlpar = "growthRate", lb = 0, ub = 10),
-        brms::set_prior("uniform(10, 72)", nlpar = "lag", lb = 10, ub = 72)
-      ),
-      # A Mandarin prefix also separates these caches from the older scope fits.
-      file = file.path(
-        mandarin_model_dir,
-        paste0(
-          "mandarin_", mandarin_negation_model_names[[w]], "_",
-          scope_name, "_lagModel"
-        )
-      ),
-      file_refit = "on_change",
-      iter = 10000,
-      seed = 1234
+    model <- fit_negation_gompertz(
+      word_data,
+      file.path(mandarin_model_dir, paste0(
+        "mandarin_", mandarin_negation_model_names[[w]], "_", scope_name, "_lagModel"
+      ))
     )
 
     word_data$predictions <- fitted(model, newdata = word_data)[, "Estimate"]
@@ -704,4 +702,13 @@ mandarin_functionword_onsetage_plot <-
   theme(text = element_text(size = 12), axis.text.y = element_text(size = 12))
 
 mandarin_functionword_onsetage_plot
+```
+
+```{r save_sampling_log, include=FALSE}
+# Publish the log only after all models and plots have completed.
+if (full_refit) {
+  options(previous_options)
+  log_path <- file.path("..", "summary", "phase2_mandarin_attempts.csv")
+  stopifnot(file.copy(attempt_log, log_path, overwrite = TRUE))
+}
 ```

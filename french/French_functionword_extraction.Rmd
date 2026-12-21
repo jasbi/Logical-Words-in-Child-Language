@@ -304,7 +304,9 @@ french_noun_pos_regex <- "^(n|noun)(:|$)"
 
 # Token IDs (childes-db `id`) of pas confirmed as nouns in the spot-check
 # but not tagged as nouns (e.g. transcripts without %mor).
-french_pas_noun_manual_ids <- integer(0)
+french_pas_noun_manual_ids <- bit64::as.integer64(c(
+  "399000191871", "400000119904", "400000544111", "400000820245", "400001108760"
+))
 
 # Words before pas that send it to the noun spot-check (determiners, numbers).
 french_det_num_before_pas <- c(
@@ -325,6 +327,7 @@ french_problem_words <- c("problème", "probleme", "problèmes", "problemes",
 # "pas mal": excluded as "not bad / quite a lot", but kept as negation when it
 # means "doesn't hurt" (after a form of faire/avoir, not followed by "de").
 # Set to FALSE to exclude every "pas mal", as the rule document is worded.
+french_keep_pas_mal_hurt <- TRUE
 french_hurt_verbs <- c("fait", "fais", "font", "faisait", "fera", "ferait",
                        "ai", "as", "a", "avait", "avais", "ont", "avez", "avons")
 
@@ -460,6 +463,17 @@ french_tokens <- french_tokens %>%
     syncategory = if_else(word_category == "nonfunction", "nonfunction", "Function")
   )
 
+# Only the five reviewed parent tokens lose their negation labels. Keep the
+# original token rows, including these nouns, for the speaker-month totals.
+manual_pas <- french_tokens %>% filter(id %in% french_pas_noun_manual_ids)
+stopifnot(
+  nrow(french_tokens) == french_n_tokens_after_age_range,
+  nrow(manual_pas) == length(french_pas_noun_manual_ids),
+  all(french_pas_noun_manual_ids %in% manual_pas$id),
+  all(manual_pas$speaker == "parent", manual_pas$negation_exclusion == "noun_pas_manual"),
+  all(manual_pas$n_pas == 0L, is.na(manual_pas$negation_scope), is.na(manual_pas$negation_category))
+)
+
 french_tokens %>%
   filter(!is.na(negation_category)) %>%
   count(speaker, negation_category, negation_scope, name = "n_tokens")
@@ -494,6 +508,19 @@ french_pas_spotcheck %>% count(excl_reason, name = "n_tokens")
 Saves `french_tokens` to `french_data/processed_data/french_tokens_processed.feather` for downstream counts and plots.
 
 ```{r save_processed_data}
+french_negation_exclusion_counts <- bind_rows(
+  french_words %>%
+    filter(!is.na(excl_reason)) %>%
+    count(type = "excluded", speaker, rule = excl_reason, name = "n_tokens"),
+  french_words %>%
+    filter(!is.na(non_rule)) %>%
+    count(type = "sentential_non", speaker, rule = non_rule, name = "n_tokens")
+)
+readr::write_csv(
+  french_negation_exclusion_counts,
+  file.path(french_processed_dir, "french_negation_exclusion_counts.csv")
+)
+
 write_feather(
   french_tokens %>% select(-.row_id),
   file.path(french_processed_dir, "french_tokens_processed.feather")

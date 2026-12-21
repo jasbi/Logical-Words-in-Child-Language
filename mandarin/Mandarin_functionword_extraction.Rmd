@@ -352,7 +352,7 @@ mei_exclusion <- c(
 
 ## Detect Negation
 
-Builds `mandarin_exclusion_pattern` and `mandarin_a_not_a_pattern` to remove excluded phrases while retaining A-not-A questions. Flags remaining negators in `mandarin_utterances$negation`.
+Masks fixed expressions and the negator inside each A-not-A question. The scope classifier and token counts use the same mask. The original gloss and its token boundaries are preserved.
 
 ```{r mandarin_exclusion_pipeline}
 # Negator characters: 不, simplified 没, traditional 沒
@@ -377,7 +377,8 @@ mandarin_exclusion_regex <- map_chr(mandarin_exclusion_phrases, phrase_pattern)
 # because 不 过 来 / 不 过 去 means "not come/go over" (real negation).
 mandarin_exclusion_regex[mandarin_exclusion_phrases == "不过"] <- "不过"
 mandarin_exclusion_regex[mandarin_exclusion_phrases == "不過"] <- "不過"
-mandarin_exclusion_regex[mandarin_exclusion_phrases == "要不"] <- "要 ?不(?! ?要)"
+# Neither side of 要 不 要 can start the connective 要不 (e.g. 要不 要 不 确定).
+mandarin_exclusion_regex[mandarin_exclusion_phrases == "要不"] <- "(?<!\\b要 ?不 )要 ?不(?! ?要)"
 mandarin_exclusion_regex[mandarin_exclusion_phrases == "可不"] <- "可 ?不(?! ?可)"
 
 # Match an excluded expression at a word or punctuation boundary.
@@ -387,25 +388,40 @@ mandarin_exclusion_pattern <- paste0(
   ")(?![\\p{L}\\p{N}])"
 )
 
-# A-not-A: a word starting with character X (not a negator), then 不/没/沒,
-# then X again. Matches 是不是, 是 不 是, 有没有, 要 不 要, 喜欢 不 喜欢.
-mandarin_a_not_a_pattern <-
-  "(?<![\\p{L}\\p{N}])(?![不没沒])(\\p{L})\\S* ?[不没沒] ?\\1"
+# Match the repeated predicate (or its short first part, as in 喜不喜欢).
+# Capture the two sides so only the intervening 不/没/沒 is masked.
+mandarin_mask <- "\uE000"
+mandarin_part <- "[\\p{Han}&&[^不没沒]]+?"
+mandarin_a_not_a_joined <- paste0(
+  "(?<![不没沒])(?![还還][没沒] )",  # preserve 没有没有 and 還沒 還沒
+  "(", mandarin_part, ")", mandarin_negators, "( ?\\1)"
+)
+mandarin_a_not_a_split <- paste0(
+  # Some transcripts attach the first predicate to the preceding word.
+  "(?:(?<![\\p{L}\\p{N}])|(?<![不没沒])(?=[好对對] )",  # 看好 不 好
+  "|(?<=[还還])(?=有 )|(?<=[我你妳他她它这這那])(?=[是有要] ))",  # 还有 没有, 这是 不 是
+  "(?<![不没沒] )",  # repeated negatives such as 不 要 不 要
+  "(?![我你妳他她它这這那啊就] |[还還] [没沒])",  # restarts such as 我 不 我 不 去
+  # The predicate can itself be split (记 得 不 记 得, 吃 过 没 吃 过).
+  "(", mandarin_part, "(?: (?![我你妳他她它还還] )", mandarin_part, ")?) ",
+  mandarin_negators, "( ?\\1)"
+)
 
-# Step 1: flag A-not-A questions (they count as negation).
-# Step 2: remove excluded phrases.
-# Step 3: negation if any 不/没/沒 is left, or it is an A-not-A question.
+mandarin_mask_exclusions <- function(text) {
+  text %>%
+    str_replace_all(mandarin_exclusion_pattern,
+                    function(m) str_replace_all(m, "\\S", mandarin_mask)) %>%
+    str_replace_all(mandarin_a_not_a_joined, paste0("\\1", mandarin_mask, "\\2")) %>%
+    str_replace_all(mandarin_a_not_a_split, paste0("\\1 ", mandarin_mask, "\\2"))
+}
+
 mandarin_code_negation <- function(data) {
   data %>%
     mutate(
-      gloss_text = coalesce(as.character(gloss), ""),
-      a_not_a = str_detect(gloss_text, mandarin_a_not_a_pattern),
-      gloss_no_exclusions = str_squish(
-        str_remove_all(gloss_text, mandarin_exclusion_pattern)
-      ),
-      negation = a_not_a | str_detect(gloss_no_exclusions, mandarin_negators)
-    ) %>%
-    select(-gloss_text)
+      masked_gloss = mandarin_mask_exclusions(str_squish(coalesce(as.character(gloss), ""))),
+      gloss_no_exclusions = str_squish(str_remove_all(masked_gloss, fixed(mandarin_mask))),
+      negation = str_detect(masked_gloss, mandarin_negators)
+    )
 }
 
 mandarin_utterances <- mandarin_code_negation(mandarin_utterances)
@@ -450,7 +466,7 @@ mandarin_negation_rules <- tribble(
   "bu_then_clause",               "discourse",   # 不 我 要 那个
   "bu_then_clause_with_negator",  "mixed",       # 不 我 不 要
   "question_ma",                  "sentential",  # 没有 吗
-  "negator_not_first",            "sentential",  # 我 不 要, 是不是
+  "negator_not_first",            "sentential",  # 我 不 要
   "more_content",                 "sentential",  # 不 玩 积木
   "pronoun_follows",              "sentential",  # 不 给 你
   "pos_not_verb_adj",             "sentential"   # 没有 人 (noun)
@@ -549,30 +565,21 @@ count(mandarin_utterances, negation_type)
 
 ## Map Scope to Tokens
 
-Splits `mandarin_utterances$gloss` into `mandarin_tokens` and assigns `negation_category` and token-level `negation_scope` while masking excluded phrases.
+Splits original and masked glosses in parallel. Only unmasked negators receive a category and scope. Independent negation in the same utterance still counts.
 
 ```{r mandarin_splittoken}
-# Mark tokens covered by an exclusion phrase. Each matched character is
-# replaced with a placeholder and spaces are kept, so the masked string
-# splits into exactly the same tokens as the original.
-mandarin_mask <- "\uE000"
-
 mandarin_tokens <- mandarin_utterances %>%
   mutate(
     .gloss  = str_squish(coalesce(as.character(gloss), "")),
-    .masked = str_replace_all(
-      .gloss, mandarin_exclusion_pattern,
-      function(m) str_replace_all(m, "\\S", mandarin_mask)
-    ),
     token        = str_split(.gloss, " "),
-    token_masked = str_split(.masked, " "),
+    token_masked = str_split(masked_gloss, " "),
     .pos         = str_split(str_squish(coalesce(as.character(part_of_speech), "")), " "),
     # Keep per-token POS only when there is one tag per token
     token_pos = map2(.pos, token, function(p, t) {
       if (length(p) == length(t)) p else rep(NA_character_, length(t))
     })
   ) %>%
-  select(-.gloss, -.masked, -.pos) %>%
+  select(-.gloss, -masked_gloss, -.pos) %>%
   unnest(c(token, token_masked, token_pos)) %>%
   filter(token != "") %>%
   group_by(id) %>%
@@ -582,11 +589,11 @@ mandarin_tokens <- mandarin_utterances %>%
 # One token = at most one negation occurrence (same unit as English).
 mandarin_tokens <- mandarin_tokens %>%
   mutate(
-    token_excluded = str_detect(token_masked, paste0("^", mandarin_mask, "+$")),
-    .is_neg = !token_excluded & str_detect(token, "[不没沒]"),
+    .is_neg = str_detect(token_masked, mandarin_negators),
+    token_excluded = !.is_neg & str_detect(token_masked, fixed(mandarin_mask)),
     negation_category = case_when(
       !.is_neg ~ NA_character_,
-      str_detect(token, "不") ~ "bu",
+      str_detect(token_masked, "不") ~ "bu",
       TRUE ~ "mei"
     )
   ) %>%
@@ -618,7 +625,7 @@ Saves `mandarin_tokens` to `mandarin_data/processed_data/mandarin_tokens_process
 ```{r save_processed_data}
 write_feather(
   mandarin_tokens %>%
-    select(-any_of(c("negation", "a_not_a", "negation_rule", "negation_type",
+    select(-any_of(c("negation", "negation_rule", "negation_type",
                      "gloss_no_exclusions", "pos_usable"))) %>%
     rename(utterance_id = id,
            utterance_gloss = gloss, gloss = token,

@@ -7,7 +7,7 @@ output: pdf_document
 
 # Setup
 
-Loads `tidyverse`, `arrow`, and `brms`, and sets `knitr::opts_chunk$set(error = FALSE)`. Defines `french_rates()`, `french_fit_gompertz()`, and helpers for fitted curves and lag plots.
+Loads `tidyverse`, `arrow`, and `brms`, and sets `knitr::opts_chunk$set(error = FALSE)`. Defines the functions for rates, model fitting, diagnostics and lag plots below.
 
 ```{r packages, include=FALSE}
 knitr::opts_chunk$set(error = FALSE)
@@ -16,58 +16,120 @@ library(arrow)
 library(brms)
 ```
 
-```{r helpers, include=FALSE}
-# Monthly and cumulative rates against full monthly token totals. Child months
-# 0-10 are zero baselines; with drop_zero_months, later months in which a
-# series does not occur are left out of its cumulative denominator.
-french_rates <- function(counts, totals, drop_zero_months = TRUE) {
-  counts %>%
-    complete(series, speaker = "child", age = 0:10, fill = list(freq = 0L)) %>%
-    left_join(totals, by = c("speaker", "age")) %>%
-    mutate(
-      total = replace_na(total, 0L),
-      freq = if_else(speaker == "child" & age <= 10, 0L, freq),
-      relfreq = if_else(total > 0, freq / total, 0),
-      ppt = relfreq * 1000,
-      pct = relfreq * 100
-    ) %>%
-    filter(!drop_zero_months | freq > 0 | (speaker == "child" & age <= 10)) %>%
-    group_by(series, speaker) %>%
+## Rates, diagnostics and model fitting
+
+The default cache policy is `on_change`. For a deliberate full refit, set `options(negation.file_refit = "always")` before knitting in a fresh session. Only a full refit replaces the language's sampling log.
+
+```{r sampling_options, include=FALSE}
+full_refit <- identical(getOption("negation.file_refit"), "always")
+if (full_refit) {
+  attempt_log <- tempfile(fileext = ".csv")
+  previous_options <- options(mc.cores = 4L, negation.diagnostics_file = attempt_log)
+}
+```
+
+```{r negation_functions, include=FALSE}
+# OPTION_1 uses one child calendar per language. Do not create observations
+# for unrecorded months after 10, or count early speech in the zero baseline.
+negation_rates <- function(counts, totals, keys) {
+  months <- totals %>%
+    filter(speaker == "child", between(age, 11, 71), total > 0) %>%
+    bind_rows(tibble(speaker = "child", age = 0:10, total = 0L)) %>%
+    arrange(age)
+  series <- distinct(counts, across(all_of(keys)))
+  by <- c(keys, "speaker", "age")
+  stopifnot(!anyDuplicated(months$age), !anyDuplicated(counts[by]))
+
+  child <- crossing(series, months) %>%
+    left_join(counts, by = by) %>%
+    mutate(freq = if_else(age <= 10, 0L, coalesce(freq, 0L)))
+  # Keep the existing coverage of the descriptive parent series.
+  parent <- counts %>%
+    filter(speaker == "parent") %>%
+    left_join(totals, by = c("speaker", "age"))
+
+  rates <- bind_rows(child, parent) %>%
+    group_by(across(all_of(c(keys, "speaker")))) %>%
     arrange(age, .by_group = TRUE) %>%
     mutate(
+      relfreq = if_else(total > 0, freq / total, 0),
+      ppt = relfreq * 1000,
       cum_freq = cumsum(freq),
       cum_total = cumsum(total),
       cumulative_relfreq = if_else(cum_total > 0, cum_freq / cum_total, 0),
       cumulative_ppt = cumulative_relfreq * 1000
     ) %>%
-    ungroup()
+    ungroup() %>%
+    select(all_of(by), freq, total, relfreq, ppt, cum_freq, cum_total,
+           cumulative_relfreq, cumulative_ppt)
+
+  # Compare every word and scope to the same full monthly token reference.
+  checks <- rates %>%
+    filter(speaker == "child") %>%
+    group_by(across(all_of(keys))) %>%
+    summarise(ok = identical(age, months$age) &&
+                identical(cum_total, cumsum(months$total)), .groups = "drop")
+  stopifnot(nrow(checks) == nrow(series), all(checks$ok))
+  rates
 }
 
-# Bayesian Gompertz curve; refits only when the data or model change.
-french_fit_gompertz <- function(data, outcome, upper_bound, file_name) {
-  brm(
-    bf(
-      as.formula(paste(
+negation_diagnostics <- function(fit) {
+  vars <- c("b_upperAsymptote_Intercept", "b_growthRate_Intercept",
+            "b_lag_Intercept", "sigma")
+  draws <- posterior::subset_draws(posterior::as_draws_array(fit), variable = vars)
+  stats <- posterior::summarise_draws(draws, "rhat", "ess_bulk")
+  sampler <- do.call(rbind, rstan::get_sampler_params(fit$fit, inc_warmup = FALSE))
+  stopifnot(nrow(stats) == 4, all(is.finite(stats$rhat)), all(is.finite(stats$ess_bulk)))
+  tibble(max_rhat = max(stats$rhat), min_bulk_ess = min(stats$ess_bulk),
+         divergences = sum(sampler[, "divergent__"]))
+}
+
+# The monthly percentage model has a fixed 0-100 prior. Each cumulative
+# word or scope model gets its own upper limit from the complete child grid.
+fit_negation_gompertz <- function(data, file, outcome = "cumulative_ppt") {
+  stopifnot(outcome %in% c("pct", "cumulative_ppt"), all(data$speaker == "child"),
+            all(is.finite(data[[outcome]])), !is.unsorted(data$age, strictly = TRUE))
+  upper <- if (outcome == "pct") 100 else max(5, ceiling(2 * max(data$cumulative_ppt)))
+  model <- sub("_lagModel$", "", basename(file))
+  run_fit <- function(control, refit, previous = NA) {
+    message("Sampling ", model, " with adapt_delta = ", control$adapt_delta)
+    # brm(fit = ...) reuses the first fit's metadata as well as the compiled code.
+    if (inherits(previous, "brmsfit")) previous$stan_args$control <- control
+    fit <- brms::brm(
+      bf(as.formula(paste(
         outcome, "~ upperAsymptote * exp(-exp(((growthRate * exp(1)) /",
         "upperAsymptote) * (lag - age) + 1))"
-      )),
-      upperAsymptote ~ 1, growthRate ~ 1, lag ~ 1,
-      nl = TRUE
-    ),
-    data = data,
-    prior = c(
-      set_prior(sprintf("uniform(0, %s)", upper_bound),
-                nlpar = "upperAsymptote", lb = 0, ub = upper_bound),
-      prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
-      prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
-    ),
-    file = file.path(french_model_dir, file_name),
-    file_refit = "on_change",
-    iter = 10000,
-    seed = 16
-  )
-}
+      )), upperAsymptote ~ 1, growthRate ~ 1, lag ~ 1, nl = TRUE),
+      data = data,
+      prior = c(
+        set_prior(sprintf("uniform(0, %s)", upper), nlpar = "upperAsymptote", lb = 0, ub = upper),
+        prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
+        prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
+      ),
+      chains = 4, iter = 10000, warmup = 5000, seed = 16,
+      control = control, fit = previous, file = file, file_refit = refit
+    )
+    diagnostics <- negation_diagnostics(fit)
+    log_path <- getOption("negation.diagnostics_file")
+    if (!is.null(log_path)) {
+      record <- tibble(model = model, adapt_delta = control$adapt_delta,
+                       max_treedepth = control$max_treedepth %||% 10L, diagnostics)
+      readr::write_csv(record, log_path, append = file.exists(log_path))
+    }
+    list(fit = fit, diagnostics = diagnostics)
+  }
 
+  first <- run_fit(list(adapt_delta = 0.95), getOption("negation.file_refit", "on_change"))
+  if (first$diagnostics$divergences > 0 || first$diagnostics$max_rhat > 1.01) {
+    # Use only the newly compiled program. Draw all four chains again.
+    retry <- run_fit(list(adapt_delta = 0.99, max_treedepth = 12), "always", first$fit)
+    return(retry$fit)
+  }
+  first$fit
+}
+```
+
+```{r helpers, include=FALSE}
 extract_negation_lag <- function(model, language_name, word_name, category_name) {
   model_summary <- brms::fixef(model)
   if (!"lag_Intercept" %in% rownames(model_summary)) {
@@ -172,7 +234,7 @@ french_negation_counts <- french_tokens_processed %>%
 
 # Calculate Relative Frequencies
 
-Calculates monthly and cumulative rates in `french_syncategory_relfreq`, `french_wordcategory_relfreq`, and `french_functionword_relfreq`. Retains every month for overall negation and drops later zero-occurrence months from the individual negator and scope series.
+Calculates monthly and cumulative rates in `french_syncategory_relfreq`, `french_wordcategory_relfreq`, and `french_functionword_relfreq`. Uses the 0–10 zero baseline and all observed child months from 11–71, with zero counts for absent targets. `negation_rates()` checks each child denominator against all monthly tokens. All retained `pas` occurrences are sentential, so one fit serves both series.
 
 ```{r relfreq}
 french_syncategory_relfreq <- french_tokens_processed %>%
@@ -180,20 +242,23 @@ french_syncategory_relfreq <- french_tokens_processed %>%
   rename(series = syncategory) %>%
   complete(nesting(speaker, age), series = c("Function", "nonfunction"),
            fill = list(freq = 0L)) %>%
-  french_rates(french_speaker_age_totals, drop_zero_months = FALSE) %>%
+  negation_rates(french_speaker_age_totals, "series") %>%
+  mutate(pct = relfreq * 100) %>%
   transmute(syncategory = series, speaker, age, freq, total, relfreq, pct,
             cum_freq, cum_total, cumulative_relfreq,
             cumulative_pct = cumulative_relfreq * 100)
 
 french_wordcategory_relfreq <- french_negation_counts %>%
   filter(series == "negation") %>%
-  french_rates(french_speaker_age_totals, drop_zero_months = FALSE) %>%
+  negation_rates(french_speaker_age_totals, "series") %>%
+  mutate(pct = relfreq * 100) %>%
   transmute(word_category = "Negation", speaker, age, freq, total, relfreq,
             ppt, pct, cum_freq, cum_total, cumulative_relfreq)
 
 french_series_relfreq <- french_negation_counts %>%
-  filter(series != "negation") %>%
-  french_rates(french_speaker_age_totals)
+  filter(series != "negation", speaker == "child" | freq > 0) %>%
+  negation_rates(french_speaker_age_totals, "series") %>%
+  mutate(pct = relfreq * 100)
 
 french_functionword_relfreq <- french_series_relfreq %>%
   filter(series %in% c("pas", "non")) %>%
@@ -232,8 +297,9 @@ french_negation_words_childdata <- french_wordcategory_relfreq %>%
   filter(speaker == "child") %>%
   arrange(age)
 
-french_negation_words_lagModel <- french_fit_gompertz(
-  french_negation_words_childdata, "pct", 100, "french_negation_words_lagModel"
+french_negation_words_lagModel <- fit_negation_gompertz(
+  french_negation_words_childdata,
+  file.path(french_model_dir, "french_negation_words_lagModel"), "pct"
 )
 
 french_negation_words_childdata$predictions <-
@@ -276,10 +342,7 @@ french_fits <- imap(french_series_models, function(file_name, series_name) {
   if (!any(childdata$freq > 0)) {
     stop("No child tokens for ", series_name, " are available for modeling.")
   }
-  model <- french_fit_gompertz(
-    childdata, "cumulative_ppt",
-    max(5, ceiling(max(childdata$cumulative_ppt) * 2)), file_name
-  )
+  model <- fit_negation_gompertz(childdata, file.path(french_model_dir, file_name))
   childdata$predictions <- fitted(model)[, "Estimate"]
   list(data = childdata, model = model)
 })
@@ -395,4 +458,13 @@ ggplot(french_age_of_production, aes(x = Estimate, y = word)) +
   labs(x = "Age (Months)", y = NULL) +
   theme_bw() +
   theme(text = element_text(size = 12))
+```
+
+```{r save_sampling_log, include=FALSE}
+# Publish the log only after all models and plots have completed.
+if (full_refit) {
+  options(previous_options)
+  log_path <- file.path("..", "summary", "phase2_french_attempts.csv")
+  stopifnot(file.copy(attempt_log, log_path, overwrite = TRUE))
+}
 ```

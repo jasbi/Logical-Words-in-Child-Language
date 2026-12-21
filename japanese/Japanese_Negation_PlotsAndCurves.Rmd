@@ -23,6 +23,119 @@ library(gridExtra)
 knitr::opts_chunk$set(error = FALSE)
 ```
 
+## Rates, diagnostics and model fitting
+
+The default cache policy is `on_change`. For a deliberate full refit, set `options(negation.file_refit = "always")` before knitting in a fresh session. Only a full refit replaces the language's sampling log.
+
+```{r sampling_options, include=FALSE}
+full_refit <- identical(getOption("negation.file_refit"), "always")
+if (full_refit) {
+  attempt_log <- tempfile(fileext = ".csv")
+  previous_options <- options(mc.cores = 4L, negation.diagnostics_file = attempt_log)
+}
+```
+
+```{r negation_functions, include=FALSE}
+# OPTION_1 uses one child calendar per language. Do not create observations
+# for unrecorded months after 10, or count early speech in the zero baseline.
+negation_rates <- function(counts, totals, keys) {
+  months <- totals %>%
+    filter(speaker == "child", between(age, 11, 71), total > 0) %>%
+    bind_rows(tibble(speaker = "child", age = 0:10, total = 0L)) %>%
+    arrange(age)
+  series <- distinct(counts, across(all_of(keys)))
+  by <- c(keys, "speaker", "age")
+  stopifnot(!anyDuplicated(months$age), !anyDuplicated(counts[by]))
+
+  child <- crossing(series, months) %>%
+    left_join(counts, by = by) %>%
+    mutate(freq = if_else(age <= 10, 0L, coalesce(freq, 0L)))
+  # Keep the existing coverage of the descriptive parent series.
+  parent <- counts %>%
+    filter(speaker == "parent") %>%
+    left_join(totals, by = c("speaker", "age"))
+
+  rates <- bind_rows(child, parent) %>%
+    group_by(across(all_of(c(keys, "speaker")))) %>%
+    arrange(age, .by_group = TRUE) %>%
+    mutate(
+      relfreq = if_else(total > 0, freq / total, 0),
+      ppt = relfreq * 1000,
+      cum_freq = cumsum(freq),
+      cum_total = cumsum(total),
+      cumulative_relfreq = if_else(cum_total > 0, cum_freq / cum_total, 0),
+      cumulative_ppt = cumulative_relfreq * 1000
+    ) %>%
+    ungroup() %>%
+    select(all_of(by), freq, total, relfreq, ppt, cum_freq, cum_total,
+           cumulative_relfreq, cumulative_ppt)
+
+  # Compare every word and scope to the same full monthly token reference.
+  checks <- rates %>%
+    filter(speaker == "child") %>%
+    group_by(across(all_of(keys))) %>%
+    summarise(ok = identical(age, months$age) &&
+                identical(cum_total, cumsum(months$total)), .groups = "drop")
+  stopifnot(nrow(checks) == nrow(series), all(checks$ok))
+  rates
+}
+
+negation_diagnostics <- function(fit) {
+  vars <- c("b_upperAsymptote_Intercept", "b_growthRate_Intercept",
+            "b_lag_Intercept", "sigma")
+  draws <- posterior::subset_draws(posterior::as_draws_array(fit), variable = vars)
+  stats <- posterior::summarise_draws(draws, "rhat", "ess_bulk")
+  sampler <- do.call(rbind, rstan::get_sampler_params(fit$fit, inc_warmup = FALSE))
+  stopifnot(nrow(stats) == 4, all(is.finite(stats$rhat)), all(is.finite(stats$ess_bulk)))
+  tibble(max_rhat = max(stats$rhat), min_bulk_ess = min(stats$ess_bulk),
+         divergences = sum(sampler[, "divergent__"]))
+}
+
+# The monthly percentage model has a fixed 0-100 prior. Each cumulative
+# word or scope model gets its own upper limit from the complete child grid.
+fit_negation_gompertz <- function(data, file, outcome = "cumulative_ppt") {
+  stopifnot(outcome %in% c("pct", "cumulative_ppt"), all(data$speaker == "child"),
+            all(is.finite(data[[outcome]])), !is.unsorted(data$age, strictly = TRUE))
+  upper <- if (outcome == "pct") 100 else max(5, ceiling(2 * max(data$cumulative_ppt)))
+  model <- sub("_lagModel$", "", basename(file))
+  run_fit <- function(control, refit, previous = NA) {
+    message("Sampling ", model, " with adapt_delta = ", control$adapt_delta)
+    # brm(fit = ...) reuses the first fit's metadata as well as the compiled code.
+    if (inherits(previous, "brmsfit")) previous$stan_args$control <- control
+    fit <- brms::brm(
+      bf(as.formula(paste(
+        outcome, "~ upperAsymptote * exp(-exp(((growthRate * exp(1)) /",
+        "upperAsymptote) * (lag - age) + 1))"
+      )), upperAsymptote ~ 1, growthRate ~ 1, lag ~ 1, nl = TRUE),
+      data = data,
+      prior = c(
+        set_prior(sprintf("uniform(0, %s)", upper), nlpar = "upperAsymptote", lb = 0, ub = upper),
+        prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
+        prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
+      ),
+      chains = 4, iter = 10000, warmup = 5000, seed = 16,
+      control = control, fit = previous, file = file, file_refit = refit
+    )
+    diagnostics <- negation_diagnostics(fit)
+    log_path <- getOption("negation.diagnostics_file")
+    if (!is.null(log_path)) {
+      record <- tibble(model = model, adapt_delta = control$adapt_delta,
+                       max_treedepth = control$max_treedepth %||% 10L, diagnostics)
+      readr::write_csv(record, log_path, append = file.exists(log_path))
+    }
+    list(fit = fit, diagnostics = diagnostics)
+  }
+
+  first <- run_fit(list(adapt_delta = 0.95), getOption("negation.file_refit", "on_change"))
+  if (first$diagnostics$divergences > 0 || first$diagnostics$max_rhat > 1.01) {
+    # Use only the newly compiled program. Draw all four chains again.
+    retry <- run_fit(list(adapt_delta = 0.99, max_treedepth = 12), "always", first$fit)
+    return(retry$fit)
+  }
+  first$fit
+}
+```
+
 # Load Data
 
 Loads `japanese_tokens_processed` from the processed Feather file with token, category, speaker, age, and negation-scope columns. Creates `japanese_data_dir` and `japanese_model_dir` for saved tables and models.
@@ -45,7 +158,7 @@ japanese_negation_words <- c("nai", "iya")
 
 # Calculate Relative Frequencies
 
-Calculates monthly and cumulative rates from `japanese_tokens_processed` by speaker and age. Sets child ages 0–10 to zero and excludes later zero-occurrence months from individual negator rates.
+Calculates monthly and cumulative rates from `japanese_tokens_processed` by speaker and age. Uses the 0–10 zero baseline and all observed child months from 11–71, with zero counts for absent targets. `negation_rates()` checks each child denominator against all monthly tokens.
 
 ## Target Negator and Other Token Rates
 
@@ -75,7 +188,7 @@ saveRDS(japanese_syncategory_relfreq, file.path(japanese_data_dir, "japanese_syn
 
 ## Individual Negator Rates
 
-Calculates monthly `ppt` and cumulative `cumulative_ppt` by `word` in `japanese_functionword_relfreq`. Retains child ages 0–10 and later months with positive counts in each word-specific cumulative denominator.
+Calculates monthly `ppt` and cumulative `cumulative_ppt` by `word` in `japanese_functionword_relfreq`. Includes each child month even when the target count is zero.
 
 ```{r functionword_relfreq}
 # Tokens per speaker and month: the denominator for every rate (ages 0-10 set to zero).
@@ -84,24 +197,8 @@ japanese_speaker_age_totals <- japanese_tokens_processed %>%
   mutate(total = if_else(speaker == "child" & age <= 10, 0L, total))
 
 japanese_functionword_relfreq <- japanese_tokens_processed %>%
-  group_by(word, speaker, age) %>%
-  summarise(freq = n(), .groups = "drop") %>%
-  complete(nesting(word) %>% mutate(speaker = "child"), age = 0:10, fill = list(freq = 0)) %>%
-  mutate(freq = ifelse(speaker == "child" & age <= 10, 0, freq)) %>%
-  left_join(japanese_speaker_age_totals, by = c("speaker", "age")) %>%
-  mutate(total = replace_na(total, 0L),
-         relfreq = ifelse(total == 0, 0, freq / total),
-         ppt = relfreq * 1000) %>%
-  filter(freq > 0 | (speaker == "child" & age %in% 0:10)) %>%
-  group_by(word, speaker) %>%
-  arrange(age) %>%
-  mutate(cum_freq = cumsum(freq),
-         cum_total = cumsum(total),
-         cumulative_relfreq = ifelse(cum_total == 0, 0, cum_freq / cum_total),
-         cumulative_ppt = cumulative_relfreq * 1000) %>%
-  ungroup() %>%
-  select(word, speaker, age, freq, total, relfreq, ppt,
-         cum_freq, cum_total, cumulative_relfreq, cumulative_ppt)
+  count(word, speaker, age, name = "freq") %>%
+  negation_rates(japanese_speaker_age_totals, "word")
 
 saveRDS(japanese_functionword_relfreq, file.path(japanese_data_dir, "japanese_functionword_relfreq.RDS"))
 ```
@@ -167,22 +264,10 @@ if (nrow(japanese_negation_words_childdata) == 0L || !any(japanese_negation_word
   stop("No retained child negation tokens are available for modeling.")
 }
 
-japanese_negation_words_lagModel <- brm(
-  bf(pct ~ upperAsymptote * exp(-exp(((growthRate*exp(1))/upperAsymptote)*(lag-age)+1)),
-     upperAsymptote ~ 1,
-     growthRate ~ 1,
-     lag ~ 1,
-     nl = TRUE),
-  data = japanese_negation_words_childdata,
-  prior = c(
-    prior(uniform(0, 100), nlpar = "upperAsymptote", lb = 0, ub = 100),
-    prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
-    prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
-  ),
-  file = file.path(japanese_model_dir, "japanese_negation_words_lagModel"),
-  file_refit = "on_change",
-  iter = 10000,
-  seed = 16)
+japanese_negation_words_lagModel <- fit_negation_gompertz(
+  japanese_negation_words_childdata,
+  file.path(japanese_model_dir, "japanese_negation_words_lagModel"), "pct"
+)
 ```
 
 ```{r negation_words_predictions}
@@ -235,25 +320,9 @@ japanese_functionword_relfreq %>%
 ```{r nai_growth_model, include=FALSE}
 japanese_nai_childdata <- filter(japanese_functionword_relfreq, word == "nai", speaker == "child") %>% arrange(age)
 
-# Upper-asymptote limit: twice the highest observed rate, at least 5.
-japanese_nai_upper_bound <- max(5, ceiling(max(japanese_nai_childdata$cumulative_ppt, na.rm = TRUE) * 2))
-
-japanese_nai_lagModel <- brm(
-  bf(cumulative_ppt ~ upperAsymptote * exp(-exp(((growthRate*exp(1))/upperAsymptote)*(lag-age)+1)),
-     upperAsymptote ~ 1,
-     growthRate ~ 1,
-     lag ~ 1,
-     nl = TRUE),
-  data = japanese_nai_childdata,
-  prior = c(
-    prior_string(paste0("uniform(0, ", japanese_nai_upper_bound, ")"), nlpar = "upperAsymptote", lb = 0, ub = japanese_nai_upper_bound),
-    prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
-    prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
-  ),
-  file = file.path(japanese_model_dir, "japanese_nai_lagModel"),
-  file_refit = "on_change",
-  iter = 10000,
-  seed = 16)
+japanese_nai_lagModel <- fit_negation_gompertz(
+  japanese_nai_childdata, file.path(japanese_model_dir, "japanese_nai_lagModel")
+)
 ```
 
 ```{r nai_predictions}
@@ -309,25 +378,9 @@ japanese_functionword_relfreq %>%
 ```{r iya_growth_model, include=FALSE}
 japanese_iya_childdata <- filter(japanese_functionword_relfreq, word == "iya", speaker == "child") %>% arrange(age)
 
-# Upper-asymptote limit: twice the highest observed rate, at least 5.
-japanese_iya_upper_bound <- max(5, ceiling(max(japanese_iya_childdata$cumulative_ppt, na.rm = TRUE) * 2))
-
-japanese_iya_lagModel <- brm(
-  bf(cumulative_ppt ~ upperAsymptote * exp(-exp(((growthRate*exp(1))/upperAsymptote)*(lag-age)+1)),
-     upperAsymptote ~ 1,
-     growthRate ~ 1,
-     lag ~ 1,
-     nl = TRUE),
-  data = japanese_iya_childdata,
-  prior = c(
-    prior_string(paste0("uniform(0, ", japanese_iya_upper_bound, ")"), nlpar = "upperAsymptote", lb = 0, ub = japanese_iya_upper_bound),
-    prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
-    prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
-  ),
-  file = file.path(japanese_model_dir, "japanese_iya_lagModel"),
-  file_refit = "on_change",
-  iter = 10000,
-  seed = 16)
+japanese_iya_lagModel <- fit_negation_gompertz(
+  japanese_iya_childdata, file.path(japanese_model_dir, "japanese_iya_lagModel")
+)
 ```
 
 ```{r iya_predictions}
@@ -375,25 +428,9 @@ Calculates `cumulative_ppt` by `negation_scope` and `negation_category` from `ja
 
 ```{r negation_scope_data}
 japanese_scope_relfreq <- japanese_tokens_processed %>%
-  filter(!is.na(negation_category)) %>%
-  group_by(negation_scope, negation_category, speaker, age) %>%
-  summarise(freq = n(), .groups = "drop") %>%
-  complete(nesting(negation_scope, negation_category) %>% mutate(speaker = "child"), age = 0:10, fill = list(freq = 0)) %>%
-  mutate(freq = ifelse(speaker == "child" & age <= 10, 0, freq)) %>%
-  left_join(japanese_speaker_age_totals, by = c("speaker", "age")) %>%
-  mutate(total = replace_na(total, 0L),
-         relfreq = ifelse(total == 0, 0, freq / total),
-         ppt = relfreq * 1000) %>%
-  filter(freq > 0 | (speaker == "child" & age %in% 0:10)) %>%
-  group_by(negation_scope, negation_category, speaker) %>%
-  arrange(age) %>%
-  mutate(cum_freq = cumsum(freq),
-         cum_total = cumsum(total),
-         cumulative_relfreq = ifelse(cum_total == 0, 0, cum_freq / cum_total),
-         cumulative_ppt = cumulative_relfreq * 1000) %>%
-  ungroup() %>%
-  select(negation_scope, negation_category, speaker, age, freq, total, relfreq, ppt,
-         cum_freq, cum_total, cumulative_relfreq, cumulative_ppt)
+  filter(!is.na(negation_category), negation_scope %in% c("sentential", "discourse")) %>%
+  count(negation_scope, negation_category, speaker, age, name = "freq") %>%
+  negation_rates(japanese_speaker_age_totals, c("negation_scope", "negation_category"))
 
 saveRDS(japanese_scope_relfreq, file.path(japanese_data_dir, "japanese_negation_scope_relfreq.RDS"))
 
@@ -406,30 +443,9 @@ japanese_scope_relfreq %>%
 
 ### Fit Scope Curves
 
-Fits Gompertz curves to scope series with positive `cumulative_ppt` and saves `japanese_sentential_negation_childdata` and `japanese_discourse_negation_childdata` with `predictions`.
+Fits Gompertz curves to all months of each nonempty scope series and saves `japanese_sentential_negation_childdata` and `japanese_discourse_negation_childdata` with `predictions`.
 
 ```{r negation_scope_curve_data, include=FALSE}
-# Gompertz curve on cumulative per-1,000 rates, with the same priors as the individual-word models.
-fit_negation_gompertz <- function(child_data, model_path, seed = 16) {
-  upper_bound <- max(5, ceiling(max(child_data$cumulative_ppt, na.rm = TRUE) * 2))
-  brm(
-    bf(cumulative_ppt ~ upperAsymptote * exp(-exp(((growthRate*exp(1))/upperAsymptote)*(lag-age)+1)),
-       upperAsymptote ~ 1,
-       growthRate ~ 1,
-       lag ~ 1,
-       nl = TRUE),
-    data = child_data,
-    prior = c(
-      prior_string(paste0("uniform(0, ", upper_bound, ")"), nlpar = "upperAsymptote", lb = 0, ub = upper_bound),
-      prior(uniform(0, 10), nlpar = "growthRate", lb = 0, ub = 10),
-      prior(uniform(10, 72), nlpar = "lag", lb = 10, ub = 72)
-    ),
-    file = model_path,
-    file_refit = "on_change",
-    iter = 10000,
-    seed = seed)
-}
-
 # Fit one model per word x scope with at least one token.
 japanese_scope_groups <- japanese_scope_relfreq %>%
   filter(speaker == "child") %>%
@@ -449,7 +465,9 @@ for (i in seq_len(nrow(japanese_scope_groups))) {
     filter(speaker == "child", negation_scope == scope_i, negation_category == word_i) %>%
     arrange(age)
 
-  model_i <- fit_negation_gompertz(childdata_i, file.path(japanese_model_dir, paste0("japanese_", key_i, "_lagModel")))
+  model_i <- fit_negation_gompertz(
+    childdata_i, file.path(japanese_model_dir, paste0("japanese_", key_i, "_lagModel"))
+  )
   childdata_i$predictions <- as.data.frame(fitted(model_i, newdata = childdata_i))[, "Estimate"]
 
   japanese_scope_models[[key_i]] <- model_i
@@ -611,4 +629,13 @@ japanese_negation_onsetage_plot <-
   theme(text = element_text(size = 12), axis.text.y = element_text(size = 12))
 
 japanese_negation_onsetage_plot
+```
+
+```{r save_sampling_log, include=FALSE}
+# Publish the log only after all models and plots have completed.
+if (full_refit) {
+  options(previous_options)
+  log_path <- file.path("..", "summary", "phase2_japanese_attempts.csv")
+  stopifnot(file.copy(attempt_log, log_path, overwrite = TRUE))
+}
 ```

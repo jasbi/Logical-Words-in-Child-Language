@@ -9,13 +9,13 @@ output:
 
 # Overview
 
-Summarizes the fitted results saved by each language's PlotsAndCurves file and draws three figures. Does not refit any model.
+This notebook reads the saved fits and draws three figures without refitting. The four-language comparison includes 13 scope series. Sparse data prevented the Japanese sentential `iya` model from converging, so its onset could not be estimated reliably. Japanese discourse `iya` remains in the comparison.
 
-1. **Sentential growth curves**: every fitted sentential word-by-scope curve, all languages on one plot, colored by language.
-2. **Discourse growth curves**: the same for discourse.
-3. **Onset estimates**: the lag estimate and 95% credible interval of every curve, with sentential and discourse distinguished by color and shape in one panel.
+1. **Sentential growth curves** show the included words by language.
+2. **Discourse growth curves** show the same measures for discourse uses.
+3. **Onset estimates** show the fitted lag and 95% credible interval for each included series, with scope distinguished by color and shape.
 
-Lag is a growth-curve parameter, not the age of a child's first observed use.
+Lag describes the population growth curve. Individual children may first use a word at different ages.
 
 Run each language's PlotsAndCurves file first. For every language, this file reads three files from `../<language>/<language>_data/processed_data/`:
 
@@ -25,7 +25,7 @@ Run each language's PlotsAndCurves file first. For every language, this file rea
 
 # Setup
 
-Loads `tidyverse`, `ggrepel`, and `stringi`, configures the PDF graphics device, and creates `summary_dir`.
+Loads `tidyverse`, `ggrepel`, and `stringi` and configures the graphics device. The main results need only the three saved tables per language. The historical audit is optional.
 
 ```{r setup, include=FALSE}
 library(tidyverse)
@@ -33,10 +33,12 @@ library(ggrepel)
 library(stringi)
 
 # Unicode-capable device for 不/没 and pinyin tone marks.
-knitr::opts_chunk$set(dev = "cairo_pdf", error = FALSE)
+knitr::opts_chunk$set(dev = getOption("negation.plot_device", "ragg_png"), error = FALSE)
 
 summary_dir <- "../summary"
-dir.create(summary_dir, showWarnings = FALSE, recursive = TRUE)
+write_outputs <- isTRUE(getOption("negation.write_outputs", TRUE))
+run_audit <- isTRUE(getOption("negation.audit", FALSE))
+set.seed(16)
 ```
 
 # Configure Languages and Plot Options
@@ -57,6 +59,11 @@ combined_languages <- tibble::tribble(
 ) %>%
   mutate(data_dir = file.path("..", slug, paste0(slug, "_data"), "processed_data"))
 
+# A subset run selects language slugs before any result files are opened.
+main_languages <- c("english", "mandarin", "french", "japanese")
+requested_languages <- getOption("negation.languages", main_languages)
+stopifnot(length(requested_languages) > 0, all(requested_languages %in% combined_languages$slug))
+combined_languages <- filter(combined_languages, slug %in% requested_languages)
 combined_language_colors <- setNames(combined_languages$color, combined_languages$language)
 
 # TRUE: skip a language whose files are missing (with a warning).
@@ -70,8 +77,14 @@ normalize_curves <- FALSE
 
 # Mandarin curve files store the character; the onset files store character + pinyin.
 combined_word_labels <- c("不" = "不 bù", "没" = "没 méi")
+word_font <- if ("Arial Unicode MS" %in% systemfonts::system_fonts()$family) "Arial Unicode MS" else "sans"
 
 combined_scopes <- c("Sentential", "Discourse")
+excluded_scope <- tibble(language = "Japanese", category = "Sentential", word = "iya")
+scope_notes <- list()
+if ("japanese" %in% requested_languages) {
+  scope_notes$Sentential <- "Japanese sentential iya was excluded because the model did not converge with sparse data."
+}
 
 plot_base_size <- 16         # points (was 12)
 plot_label_size <- 5         # end-of-line labels on the curve plots, in mm (5 mm ≈ 14 pt; was 3.2)
@@ -172,7 +185,7 @@ read_curves <- function(language, data_dir, slug, scope) {
 
 ## Combine and Validate Results
 
-Loads and binds each language's tables into `combined_onsets` and `combined_curves`, checks matching keys, and saves the results to `summary_dir`.
+Loads and binds each language's tables into `combined_onsets` and `combined_curves`, and checks the keys in both directions before exporting any tables.
 
 ```{r load_results}
 combined_onsets <- pmap_dfr(
@@ -187,6 +200,11 @@ combined_curves <- combined_languages %>%
 
 combined_keys <- c("language", "category", "word")
 
+# Exclude only the approved word and scope from both main exports. Leave the
+# language-level results and the full Phase 2 audit available for inspection.
+combined_onsets <- anti_join(combined_onsets, excluded_scope, by = combined_keys)
+combined_curves <- anti_join(combined_curves, excluded_scope, by = combined_keys)
+
 if (anyDuplicated(combined_onsets[combined_keys]) > 0L) {
   stop("Duplicate language-category-word rows across the onset tables.")
 }
@@ -196,7 +214,7 @@ combined_curve_keys <- distinct(combined_curves, across(all_of(combined_keys)))
 combined_no_onset <- anti_join(combined_curve_keys, combined_onsets, by = combined_keys)
 combined_no_curve <- anti_join(combined_onsets, combined_curve_keys, by = combined_keys)
 if (nrow(combined_no_onset) > 0L || nrow(combined_no_curve) > 0L) {
-  warning(
+  stop(
     "Curves and onset tables do not match.\n",
     "Curve without onset: ",
     paste(apply(combined_no_onset, 1, paste, collapse = " / "), collapse = "; "), "\n",
@@ -204,6 +222,13 @@ if (nrow(combined_no_onset) > 0L || nrow(combined_no_curve) > 0L) {
     paste(apply(combined_no_curve[combined_keys], 1, paste, collapse = " / "), collapse = "; "),
     call. = FALSE
   )
+}
+
+if (setequal(requested_languages, main_languages) && !allow_missing_languages) {
+  stopifnot(nrow(combined_onsets) == 13L,
+            sum(combined_onsets$category == "Sentential") == 7L,
+            sum(combined_onsets$category == "Discourse") == 6L,
+            !anyDuplicated(combined_curves[c(combined_keys, "age")]))
 }
 
 language_levels <- intersect(combined_languages$language,
@@ -216,14 +241,209 @@ combined_curves <- combined_curves %>%
   mutate(language = factor(language, levels = language_levels),
          category = factor(category, levels = combined_scopes))
 
-saveRDS(combined_onsets, file.path(summary_dir, "combined_negation_scope_age_of_production.RDS"))
-write_csv(combined_onsets, file.path(summary_dir, "combined_negation_scope_age_of_production.csv"))
-saveRDS(combined_curves, file.path(summary_dir, "combined_negation_scope_curves.RDS"))
+message(nrow(combined_curves), " plotted rows, ", nrow(combined_onsets),
+        " matched series, 0 unmatched keys.")
 
 # What went into the figures.
 combined_onsets %>%
   arrange(category, language, Estimate) %>%
   mutate(across(c(Estimate, Est.Error, Q2.5, Q97.5), ~ round(.x, 1)))
+```
+
+## Table 1 sample counts
+
+When the four processed Feather files and their extraction summaries are present, recount the sample before applying the zero baseline. The main comparison also works from the saved onset and curve tables alone.
+
+```{r sample_counts}
+# Table 1 includes all observed ages, before the 0–10 modeling baseline.
+data_path <- function(lg, suffix) {
+  file.path("..", lg, paste0(lg, "_data"), "processed_data", paste0(lg, "_", suffix))
+}
+exclusions_path <- function(lg) {
+  file.path("..", lg, paste0(lg, "_data"), "raw_data", paste0("exclusions_", lg, "_summary.csv"))
+}
+counts_available <- setequal(requested_languages, main_languages) &&
+  all(file.exists(data_path(main_languages, "tokens_processed.feather"))) &&
+  all(file.exists(exclusions_path(main_languages)))
+if (counts_available) {
+  sample_info <- map(set_names(main_languages), function(lg) {
+    tokens <- arrow::read_feather(data_path(lg, "tokens_processed.feather"),
+                                 col_select = c(speaker, age, corpus_id, target_child_id))
+    children <- filter(tokens, speaker == "child")
+    stopifnot(all(tokens$age %in% 0:71), !anyNA(tokens$corpus_id),
+              !anyNA(children$target_child_id))
+    exclusions <- read_csv(exclusions_path(lg), show_col_types = FALSE)
+    counts <- tibble(
+      language = str_to_title(lg),
+      contributing_corpora = n_distinct(tokens$corpus_id),
+      speaking_children = n_distinct(children$target_child_id),
+      processed_tokens_all_speakers = nrow(tokens),
+      processed_tokens_child = nrow(children),
+      age_count_unit = if (lg == "mandarin") "utterances" else "tokens",
+      initial = exclusions[[1]], missing_or_nonfinite_age = exclusions$missing_or_nonfinite_age,
+      outside_0_to_71_months = exclusions$outside_age_range, retained = exclusions$n_after_age_range
+    )
+    months <- children %>% filter(age >= 11) %>% count(age, name = "total") %>%
+      bind_rows(tibble(age = 0:10, total = 0L)) %>% arrange(age)
+    list(counts = counts, months = months)
+  })
+  table_1 <- map_dfr(sample_info, "counts")
+  table_1
+}
+```
+
+## Optional audit of the original and refitted estimates
+
+Set `options(negation.audit = TRUE)` before knitting to check all 25 saved models and compare the original 14 scope estimates with their refits. This requires the original snapshot, the four sampling logs, extraction outputs and model caches. It reads existing fits without sampling. The main comparison still excludes Japanese sentential `iya`.
+
+```{r audit_inputs, eval=run_audit, include=FALSE}
+stopifnot(counts_available, setequal(requested_languages, main_languages))
+library(brms)
+languages <- main_languages
+snapshot <- read_csv("phase2_original_snapshot.csv", show_col_types = FALSE)
+keys <- c("language", "word", "scope")
+stopifnot(nrow(snapshot) == 14L, !anyDuplicated(snapshot[keys]),
+          !anyDuplicated(snapshot$model), setequal(tolower(snapshot$language), languages))
+
+negation_diagnostics <- function(fit) {
+  vars <- c("b_upperAsymptote_Intercept", "b_growthRate_Intercept",
+            "b_lag_Intercept", "sigma")
+  draws <- posterior::subset_draws(posterior::as_draws_array(fit), variable = vars)
+  stats <- posterior::summarise_draws(draws, "rhat", "ess_bulk")
+  sampler <- do.call(rbind, rstan::get_sampler_params(fit$fit, inc_warmup = FALSE))
+  stopifnot(nrow(stats) == 4, all(is.finite(stats$rhat)), all(is.finite(stats$ess_bulk)))
+  tibble(max_rhat = max(stats$rhat), min_bulk_ess = min(stats$ess_bulk),
+         divergences = sum(sampler[, "divergent__"]))
+}
+```
+
+```{r audit_models, eval=run_audit, include=FALSE}
+# Check each plotted series independently against the input Feather and fitted model.
+check_series <- function(d, months, fit, response) {
+  stopifnot(all(d$age == months$age), nrow(d) == nrow(months),
+            all(d$total == months$total), all(d$cum_total == cumsum(months$total)),
+            all(d$freq[d$age <= 10] == 0), all(d$cum_freq == cumsum(d$freq)),
+            all(fit$data$age == months$age), nrow(fit$data) == nrow(months),
+            all(fit$data[[response]] == d[[response]]),
+            all(is.finite(d$predictions)),
+            max(abs(d$predictions - fitted(fit)[, "Estimate"])) < 1e-9)
+  if (response == "cumulative_ppt") {
+    expected <- ifelse(d$cum_total > 0, d$cum_freq / d$cum_total * 1000, 0)
+    stopifnot(all(d$cumulative_ppt == expected))
+  }
+}
+
+attempts <- map_dfr(languages, function(lg) {
+  read_csv(paste0("phase2_", lg, "_attempts.csv"), show_col_types = FALSE) %>%
+    mutate(slug = lg)
+})
+stopifnot(n_distinct(attempts$model) == 25, all(snapshot$model %in% attempts$model))
+diagnostics <- map_dfr(unique(attempts$model), function(name) {
+  runs <- filter(attempts, model == name)
+  first <- slice_head(runs, n = 1)
+  last <- slice_tail(runs, n = 1)
+  retry <- first$divergences > 0 || first$max_rhat > 1.01
+  lg <- first$slug
+  path <- file.path("..", lg, paste0(lg, "_model"), "modeling", paste0(name, "_lagModel.rds"))
+  stopifnot(nrow(runs) == 1L + retry, first$adapt_delta == 0.95,
+            !retry || (last$adapt_delta == 0.99 && last$max_treedepth == 12),
+            file.mtime(path) > file.mtime("phase2_original_snapshot.csv"))
+  fit <- readRDS(path)
+  args <- fit$fit@stan_args
+  stopifnot(length(args) == 4L, all(map_lgl(args, function(a) {
+    a$seed == 16 && a$iter == 10000 && a$warmup == 5000 &&
+      a$control$adapt_delta == last$adapt_delta &&
+      (a$control$max_treedepth %||% 10L) == last$max_treedepth
+  })))
+  stat <- negation_diagnostics(fit)
+  stopifnot(isTRUE(all.equal(stat, select(last, all_of(names(stat))), tolerance = 1e-10)))
+  months <- sample_info[[lg]]$months
+  scope <- filter(snapshot, model == name)
+  overall <- "pct" %in% names(fit$data)
+  response <- if (overall) "pct" else "cumulative_ppt"
+  if (!nrow(scope) || name == "french_pas") {
+    stem <- if (name == "english_function_word") "english_negation_words" else name
+    d <- readRDS(data_path(lg, paste0(sub("^[^_]+_", "", stem), "_childdata.RDS")))
+    check_series(d, months, fit, response)
+  }
+  if (nrow(scope)) {
+    d <- readRDS(data_path(lg, paste0(tolower(scope$scope), "_negation_childdata.RDS")))
+    d <- filter(d, negation_category == sub(" .*", "", scope$word))
+    check_series(d, months, fit, response)
+  }
+
+  draws <- posterior::as_draws_df(fit)
+  upper <- as.numeric(fit$prior$ub[fit$prior$nlpar == "upperAsymptote" & fit$prior$coef == ""])
+  stopifnot(length(upper) == 1L, nrow(draws) == 20000L,
+            upper == if (overall) 100 else max(5, ceiling(2 * max(d$cumulative_ppt))))
+  growth <- draws$b_growthRate_Intercept
+  asymptote <- draws$b_upperAsymptote_Intercept
+  lag_stats <- fixef(fit)["lag_Intercept", ]
+  tibble(
+    model = name, n_months = nrow(months), child_denominator = sum(months$total),
+    zero_target_months_after_10 = sum(d$age >= 11 & d$freq == 0),
+    initial_divergences = first$divergences, initial_max_rhat = first$max_rhat,
+    initial_min_bulk_ess = first$min_bulk_ess, retried = retry,
+    adapt_delta = last$adapt_delta, max_treedepth = last$max_treedepth,
+    stat, passes_checks = stat$divergences == 0 & stat$max_rhat <= 1.01,
+    growthRate_mean = mean(growth), growthRate_ub = 10,
+    growthRate_lower5_pct = 100 * mean(growth <= 0.5),
+    growthRate_upper5_pct = 100 * mean(growth >= 9.5),
+    upperAsymptote_mean = mean(asymptote), upperAsymptote_ub = upper,
+    upperAsymptote_lower5_pct = 100 * mean(asymptote <= 0.05 * upper),
+    upperAsymptote_upper5_pct = 100 * mean(asymptote >= 0.95 * upper),
+    lag_below_10_5_pct = 100 * mean(draws$b_lag_Intercept < 10.5),
+    Estimate = lag_stats["Estimate"], Est.Error = lag_stats["Est.Error"],
+    Q2.5 = lag_stats["Q2.5"], Q97.5 = lag_stats["Q97.5"]
+  )
+})
+
+# The historical comparison keeps all 14 fits. Check the 13 main fits before
+# the notebook writes its exports, even if the excluded model later converges.
+main_models <- setdiff(snapshot$model, "japanese_iya_sentential")
+stopifnot(length(main_models) == 13L,
+          all(main_models %in% diagnostics$model[diagnostics$passes_checks]))
+```
+
+```{r audit_comparison, eval=run_audit}
+stopifnot(setequal(combined_languages$slug, languages),
+          nrow(combined_no_curve) == 0L, nrow(combined_no_onset) == 0L,
+          nrow(combined_onsets) == length(main_models),
+          !anyDuplicated(combined_curves[c(combined_keys, "age")]))
+new <- combined_onsets %>% rename(scope = category) %>%
+  mutate(across(all_of(keys), as.character)) %>%
+  inner_join(select(snapshot, all_of(keys), model), by = keys, relationship = "one-to-one") %>%
+  arrange(model)
+cols <- c("Estimate", "Est.Error", "Q2.5", "Q97.5")
+from_fits <- diagnostics %>% filter(model %in% new$model) %>% arrange(model)
+stopifnot(setequal(new$model, main_models),
+          all(as.matrix(new[cols]) == as.matrix(from_fits[cols])),
+          nrow(combined_curves) == sum(from_fits$n_months))
+comparison <- snapshot %>%
+  inner_join(select(diagnostics, model, all_of(cols), divergences, max_rhat, min_bulk_ess),
+             by = "model", suffix = c("_old", "_new"), relationship = "one-to-one") %>%
+  transmute(language, word, scope, old_lag = Estimate_old,
+            old_cri = sprintf("[%.3f, %.3f]", Q2.5_old, Q97.5_old),
+            new_lag = Estimate_new, new_cri = sprintf("[%.3f, %.3f]", Q2.5_new, Q97.5_new),
+            delta_lag = new_lag - old_lag, old_divergences = divergences_old,
+            new_divergences = divergences_new, new_max_rhat = max_rhat_new,
+            new_min_bulk_ess = min_bulk_ess_new) %>%
+  arrange(match(tolower(language), languages), word, scope)
+stopifnot(nrow(comparison) == 14L, !anyNA(comparison))
+print(semi_join(comparison, new, by = keys), width = Inf)
+```
+
+## Save summary tables
+
+```{r save_tables, eval=write_outputs, include=FALSE}
+saveRDS(combined_onsets, file.path(summary_dir, "combined_negation_scope_age_of_production.RDS"))
+write_csv(combined_onsets, file.path(summary_dir, "combined_negation_scope_age_of_production.csv"))
+saveRDS(combined_curves, file.path(summary_dir, "combined_negation_scope_curves.RDS"))
+if (counts_available) write_csv(table_1, file.path(summary_dir, "table_1_sample_counts.csv"))
+if (run_audit) {
+  write_csv(diagnostics, file.path(summary_dir, "phase2_model_diagnostics.csv"))
+  write_csv(comparison, file.path(summary_dir, "phase2_original_vs_new_comparison.csv"))
+}
 ```
 
 # Plot Growth Curves
@@ -286,12 +506,14 @@ plot_scope_curves <- function(scope) {
       title = paste(scope, "Negation"),
       x = "Child Age (Months)",
       y = y_label,
+      caption = scope_notes[[scope]],
       color = "Language"
     ) +
     theme_bw(base_size = plot_base_size) +
     theme(
       plot.title = element_text(size = rel(1.3), hjust = 0.5),
       axis.text = element_text(color = "grey15"),
+      plot.caption = element_text(size = rel(0.75), color = "grey40", hjust = 0),
       panel.grid.minor = element_blank(),
       panel.grid.major = element_line(color = "grey92"),
       legend.position = "bottom"
@@ -350,20 +572,22 @@ combined_onset_plot <-
   scale_y_continuous(breaks = -combined_onset_rows$row,
                      labels = combined_onset_rows$label,
                      expand = expansion(add = 0.5)) +
-  scale_x_continuous(breaks = seq(0, 72, 6), expand = expansion(mult = 0.01)) +
-  coord_cartesian(xlim = c(0, 72)) +
+  # Show the full retained intervals and the 10-month reference line.
+  scale_x_continuous(n.breaks = 7, expand = expansion(mult = 0.06)) +
   scale_color_manual(values = combined_scope_colors, name = NULL) +
   scale_shape_manual(values = combined_scope_shapes, name = NULL) +
   labs(
     title = "Estimated Onset of Negation",
     x = "Fitted lag (months), with 95% credible interval",
     y = NULL,
-    caption = "Dashed line: end of the 0–10-month zero baseline; estimates near it are left-censored."
+    caption = paste(c("The dashed line marks the 10-month lower bound for fitted lag.",
+                      unlist(scope_notes)), collapse = "\n")
   ) +
   theme_bw(base_size = plot_base_size) +
   theme(
     plot.title = element_text(size = rel(1.3), hjust = 0.5),
     axis.text = element_text(color = "grey15"),
+    axis.text.y = element_text(family = word_font),
     plot.caption = element_text(size = rel(0.75), color = "grey40", hjust = 0),
     panel.grid.minor = element_blank(),
     panel.grid.major.y = element_blank(),
@@ -377,7 +601,7 @@ combined_onset_plot
 
 Saves `combined_sentential_curve_plot`, `combined_discourse_curve_plot`, and `combined_onset_plot` as RDS and PNG files in `summary_dir`.
 
-```{r save_figures}
+```{r save_figures, eval=write_outputs}
 combined_figures <- list(
   combined_sentential_curve_plot = c(10, 6),
   combined_discourse_curve_plot  = c(10, 6),
@@ -391,4 +615,68 @@ for (name in names(combined_figures)) {
   ggsave(file.path(summary_dir, paste0(name, ".png")), plot,
          width = size[1], height = size[2], dpi = 300)
 }
+```
+
+# Optional original versus refitted intervals
+
+The paired interval plot uses the same 13 series as the main comparison. The audit CSV retains the excluded fit for review.
+
+```{r audit_plot, eval=run_audit, fig.width=10.6, fig.height=8.5}
+# Paired credible intervals for the refits that passed both checks. The full
+# table retains the failed fits so the audit never drops a word or scope.
+rows <- comparison %>%
+  semi_join(new, by = keys) %>%
+  left_join(select(snapshot, all_of(keys), model, Q2.5, Q97.5), by = keys) %>%
+  left_join(select(diagnostics, model, Q2.5, Q97.5, passes_checks), by = "model",
+            suffix = c("_old", "_new")) %>%
+  filter(passes_checks) %>%
+  mutate(y = rev(row_number()), change = if_else(abs(delta_lag) < .005, "0.00",
+                                                sprintf("%+.2f", delta_lag)))
+intervals <- bind_rows(
+  transmute(rows, y = y + 0.15, lag = old_lag, low = Q2.5_old, high = Q97.5_old,
+            fit = if_else(old_divergences > 0, "Original with divergences", "Original")),
+  transmute(rows, y = y - 0.15, lag = new_lag, low = Q2.5_new, high = Q97.5_new, fit = "Refit")
+)
+palette <- c("Original" = "#69778A", "Original with divergences" = "#B46120", "Refit" = "#006D70")
+top <- nrow(rows) + 0.9
+header <- tibble(x = c(3.6, 6.0, 7.5, 10, 22.8), align = c(0, 0, 0, 0, 1),
+                 text = c("Language", "Word", "Scope", "Fitted lag in months", "Change"))
+groups <- filter(rows, !duplicated(language))
+comparison_plot <- ggplot() +
+  geom_segment(data = tibble(x = seq(10, 20, 2)), aes(x = x, xend = x),
+               y = 0.5, yend = top - 0.42, colour = "#E2E8EB", linewidth = 0.35) +
+  geom_hline(yintercept = c(groups$y + 0.5, 0.5), colour = "#C3CFD5", linewidth = 0.4) +
+  geom_text(data = header, aes(x, top, label = text, hjust = align),
+            size = 3.6, fontface = "bold", colour = "#465768") +
+  geom_text(data = groups, aes(3.6, y, label = language), hjust = 0,
+            colour = "#163349", fontface = "bold", size = 4) +
+  geom_text(data = rows, aes(6, y, label = word), hjust = 0, colour = "#163349",
+            family = word_font, size = 4) +
+  geom_text(data = rows, aes(7.5, y, label = scope), hjust = 0, colour = "#465768", size = 3.8) +
+  geom_segment(data = intervals, aes(x = low, xend = high, y = y, yend = y, colour = fit),
+               linewidth = 0.75) +
+  geom_point(data = intervals, aes(lag, y, colour = fit, shape = fit),
+             fill = "white", stroke = 0.85, size = 2.5) +
+  geom_text(data = rows, aes(22.8, y, label = change), hjust = 1, size = 4, colour = "#005D62") +
+  scale_colour_manual(values = palette, limits = names(palette), name = NULL) +
+  scale_shape_manual(values = c(21, 24, 16), limits = names(palette), name = NULL) +
+  scale_x_continuous(breaks = seq(10, 20, 2), limits = c(3.6, 22.8), expand = expansion(add = 0.1)) +
+  scale_y_continuous(limits = c(0.5, top + 0.35), expand = expansion(mult = 0)) +
+  labs(title = "Fitted onset by language, word and scope",
+       subtitle = "Points show posterior means. Lines show 95% credible intervals. Positive changes indicate later estimates.",
+       caption = paste("Only refits with zero divergences and maximum R-hat ≤ 1.01 are plotted.",
+                       scope_notes$Sentential, sep = "\n")) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(), axis.title = element_blank(), axis.text.y = element_blank(),
+        axis.text.x = element_text(colour = "#465768", size = 11),
+        legend.position = "top", legend.justification = "left", legend.margin = margin(0, 0, 6, 0),
+        plot.title = element_text(face = "bold", colour = "#163349", size = 20),
+        plot.subtitle = element_text(colour = "#465768", margin = margin(4, 0, 6, 0)),
+        plot.caption = element_text(hjust = 0, colour = "#465768", margin = margin(10, 0, 0, 0)),
+        plot.margin = margin(20, 20, 16, 16))
+if (write_outputs) {
+  ggsave("phase2_original_vs_new.png", comparison_plot, device = ragg::agg_png,
+         width = 10.6, height = 8.5, dpi = 240)
+}
+comparison_plot
 ```

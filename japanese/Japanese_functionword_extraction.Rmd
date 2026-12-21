@@ -258,14 +258,14 @@ readr::write_csv(
 
 ## Assign Speaker Roles
 
-Maps target-child roles to `child` and other nonmissing roles to `parent` in `japanese_tokens$speaker`, leaving missing roles as `NA`.
+Maps target-child roles to `child` and every other role, including missing values, to `parent` in `japanese_tokens$speaker`.
 
 ```{r speaker_roles}
 japanese_tokens <- japanese_tokens %>%
   mutate(
-    speaker = if_else(
-      str_to_lower(as.character(speaker_role), locale = "en") == "target_child",
-      "child", "parent"
+    speaker = case_when(
+      str_to_lower(as.character(speaker_role), locale = "en") == "target_child" ~ "child",
+      TRUE ~ "parent"
     )
   )
 ```
